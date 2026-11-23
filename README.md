@@ -1,4 +1,4 @@
-# DSMS for Claude Code, read-only and without handing the token to Claude
+# DSMS for Claude Code, read-only and without showing the token to Claude
 
 A [Claude Code](https://code.claude.com) plugin that lets you query a
 [DSMS](https://github.com/MI-FraunhoferIWM/dsms-python-sdk) instance (Dataspace Management System,
@@ -7,12 +7,15 @@ ontology terms.
 
 Two design goals:
 
-1. **Claude never gets the token.** It is not in the prompt, not in a config file of the project and not in the
-   environment of Claude Code. A small local MCP server reads it from a file in your home directory and only
-   returns query results.
-2. **Read-only.** There are no tools to create, change or delete anything. SPARQL accepts only `SELECT`, `ASK`,
-   `CONSTRUCT` and `DESCRIBE`, and the only `POST` requests the server sends are the read-only search and SPARQL
-   endpoints.
+1. **The token is not shown to Claude in normal use.** It is not in the prompt, not in a config file of the project,
+   not in the environment of Claude Code and not in the tool results. A small local MCP server reads it from a file
+   in your home directory and only returns query results. This protects against accidental exposure. It is a hard
+   boundary only together with the sandbox settings below (`denyRead` on the credentials folder and
+   `allowUnsandboxedCommands: false`), see [How far does this protection go?](#how-far-does-this-protection-go)
+2. **Read-only tools.** There are no tools to create, change or delete anything. SPARQL accepts only queries
+   (`SELECT`, `ASK`, `CONSTRUCT`, `DESCRIBE`, checked with the rdflib SPARQL parser), and the only `POST` requests
+   the server sends are the read-only search and SPARQL endpoints. Note that the token itself carries the full
+   rights of your DSMS user: read-only applies to what this server sends, not to the token.
 
 ## How it works
 
@@ -76,8 +79,33 @@ claude mcp add dsms --scope user -- uv run --quiet --script /path/to/dsms_mcp.py
 ### 4. Keep Claude's own tools away from the file
 
 The MCP server is one way to the file. Claude Code also has its own file tools and a shell, both running as your OS
-user. Add a deny rule to your **user** settings `~/.claude/settings.json` (Windows:
-`%USERPROFILE%\.claude\settings.json`), see [`examples/settings.user.json`](examples/settings.user.json):
+user. Text that Claude reads through the tools (a K-Item, an attachment) could even ask it to open the file.
+
+**Recommended (macOS, Linux, WSL2): sandbox.** Put
+[`examples/settings.sandbox.json`](examples/settings.sandbox.json) into your **user** settings
+`~/.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "deny": ["Read(~/.dsms/**)", "Edit(~/.dsms/**)"]
+  },
+  "sandbox": {
+    "enabled": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": { "denyRead": ["~/.dsms"] }
+  }
+}
+```
+
+`denyRead` makes the OS block every shell command that tries to read the folder, including scripts.
+`allowUnsandboxedCommands: false` removes the escape hatch: without it, Claude can rerun a blocked command outside
+the sandbox, and then only a permission prompt stands in the way (none in auto or bypass mode). The MCP server is
+started by Claude Code itself, not through the sandboxed shell, so it can still read the file. Details:
+[Claude Code sandboxing](https://code.claude.com/docs/en/sandboxing).
+
+**Native Windows (no sandbox): deny rules only.** Use [`examples/settings.user.json`](examples/settings.user.json)
+in `%USERPROFILE%\.claude\settings.json`:
 
 ```json
 {
@@ -88,7 +116,10 @@ user. Add a deny rule to your **user** settings `~/.claude/settings.json` (Windo
 ```
 
 Deny rules win over allow rules from any other settings file, so a project cannot loosen them. Check with
-`/permissions`. For a team, put the same rules into managed settings.
+`/permissions`. For a team, put the same rules into managed settings. Without the sandbox this is protection
+against accidents, not a boundary, see the table below.
+
+If you set `DSMS_ENV` to another path, the deny rules and `denyRead` have to name that path instead of `~/.dsms`.
 
 ## How far does this protection go?
 
@@ -96,27 +127,17 @@ Be precise about what each layer does:
 
 | Layer | Stops | Does not stop |
 |---|---|---|
-| Token only in `~/.dsms/dsms.env`, read by the MCP server | the token ever being part of the prompt, the project or the tool results | Claude deliberately opening the file with its own tools |
-| `permissions.deny` `Read(~/.dsms/**)` | Claude's built-in Read, Edit, Write, Grep and Glob tools, `@` mentions | a shell command such as `cat` or a Python one-liner: deny rules on Bash match command text and are not a security boundary |
-| Sandbox: `sandbox.filesystem.denyRead` | shell commands too, enforced by the OS | runs on macOS, Linux and WSL2 only, not on native Windows |
-| Remote MCP server with its own service account | the token being on your machine at all | needs a server and an auth layer in front of it |
+| Token only in `~/.dsms/dsms.env`, read by the MCP server | the token ever being part of the prompt, the project or the tool results (accidental exposure) | Claude deliberately opening the file, for example because text in a K-Item or attachment tells it to |
+| `permissions.deny` `Read(~/.dsms/**)` | Claude's built-in Read, Edit, Write, Grep and Glob tools, `@` mentions, and the file commands Claude Code recognizes in Bash (`cat`, `head`, `sed`, redirections) | a command that reads the file without naming it, or a Python or Node script that opens the file itself ([docs](https://code.claude.com/docs/en/permissions#read-and-edit)) |
+| Sandbox: `sandbox.filesystem.denyRead` plus `allowUnsandboxedCommands: false` | every shell command and script, enforced by the OS, without a way to rerun outside the sandbox | runs on macOS, Linux and WSL2 only, not on native Windows |
+| Remote MCP server with its own scoped token | the token being on your machine at all | needs a server and an auth layer in front of it |
 
-In practice layers 1 and 2 mean the token is never shown to Claude in normal use, and Claude is told by the skill
-never to read the credentials file. For a hard boundary against the shell as well, use one of the last two rows.
+So "Claude never gets the token" holds only with the sandbox row (or a remote server). With the first two rows
+alone, the accurate claim is "the token is not shown to Claude in normal use". The skill also tells Claude never to
+read the credentials file, but an instruction is not a boundary.
 
-**Sandbox (macOS, Linux, WSL2).** [`examples/settings.sandbox.json`](examples/settings.sandbox.json) adds:
-
-```json
-{
-  "sandbox": {
-    "enabled": true,
-    "filesystem": { "denyRead": ["~/.dsms"] }
-  }
-}
-```
-
-Sandboxed shell commands then cannot read the folder. The MCP server is started by Claude Code itself, not through
-the sandboxed shell, so it still can. Details: [Claude Code sandboxing](https://code.claude.com/docs/en/sandboxing).
+Whatever the setup, the token carries the full rights of your DSMS user. The tools of this server are read-only;
+anything else that gets hold of the token is not.
 
 **Remote MCP server.** The same server can be run on a host that holds a service token and be reached over HTTP
 (`claude mcp add --transport http ...`). Then put an authentication layer in front of it (Claude Code supports
@@ -137,7 +158,14 @@ dsms = DSMS(env=str(Path.home() / ".dsms" / "dsms.env"))
 rows = dsms.sparql_interface.query("SELECT ?class (COUNT(?s) AS ?n) WHERE { ?s a ?class } GROUP BY ?class")
 ```
 
-Note that the shell layer from the table above applies here as well: the script runs as your user.
+**This path does not have the same protection as the MCP server.** Be aware of two cases:
+
+- With the sandbox and `denyRead` on `~/.dsms`, the script fails when Claude runs it from the shell, because it
+  cannot read the credentials file. Run such scripts yourself, outside Claude Code.
+- Without the sandbox, the script reads the token as your user. Since Claude writes the script, it could also print
+  the token (for example `dsms.config.token.get_secret_value()`). `SecretStr` only prevents accidental printing.
+
+Use the MCP tools when Claude itself should query the DSMS, and the SDK for scripts you review and run yourself.
 
 ## Tools
 
@@ -145,12 +173,12 @@ Note that the shell layer from the table above applies here as well: the script 
 |---|---|
 | `list_ktypes` | which kinds of items exist |
 | `read_ktype` | fields of a K-Type with widget, unit, term (IRI) and link target |
-| `list_kitems` | items, optionally of one K-Type |
+| `list_kitems` | items, optionally of one K-Type (pages through the whole instance, flag `complete`) |
 | `search_kitems` | full-text search |
 | `read_kitem` | all fields, links and attachments of an item |
 | `read_attachment` | CSV and text directly, images and PDF saved to a temp folder |
 | `sparql` | read-only SPARQL over the graph (`SELECT`, `ASK`, `CONSTRUCT`, `DESCRIBE`) |
-| `search_terms` | terms of the loaded ontologies |
+| `search_terms` | terms of the loaded ontologies (`kind`: class, object_property, data_property, annotation_property, property, measurement_unit, all) |
 
 The skill `dsms-query` tells Claude how to use them (check the structure first, SPARQL for evaluations, values with
 unit and source item) and sets the rules: no personal data of people in the output, no DSMS data to external
@@ -172,8 +200,8 @@ Example questions:
 | `plugins/dsms-readonly/skills/dsms-query/SKILL.md` | instructions for Claude |
 | `examples/dsms.env.example` | template for the credentials file |
 | `examples/settings.user.json` | deny rules for Claude's file tools |
-| `examples/settings.sandbox.json` | deny rules plus sandbox (macOS, Linux, WSL2) |
-| `examples/sdk_example.py` | SDK script that loads the token without Claude seeing it |
+| `examples/settings.sandbox.json` | recommended: deny rules plus sandbox without escape hatch (macOS, Linux, WSL2) |
+| `examples/sdk_example.py` | SDK script that loads the token in its own process (see the limits in the SDK section) |
 
 ## Disclaimer
 

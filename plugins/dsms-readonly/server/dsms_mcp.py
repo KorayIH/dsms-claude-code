@@ -1,21 +1,23 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["mcp>=1.2,<2", "httpx>=0.27"]
+# dependencies = ["mcp>=1.2,<2", "httpx>=0.27", "rdflib>=7.1"]
 # ///
 """Read-only MCP server for a DSMS instance (Dataspace Management System, materials-data.space).
 
 The server reads the access token itself from an env file in the user's home directory
-(default ~/.dsms/dsms.env, other path via the environment variable DSMS_ENV). Claude never sees the token:
-it only gets the results of the tools below. The token is never returned and is masked in error messages.
+(default ~/.dsms/dsms.env, other path via the environment variable DSMS_ENV). The token is not part of the
+prompt or of the tool results: it is never returned and is masked in error messages. Whether Claude could still
+read the file with its own tools depends on the Claude Code settings, see the README.
 
-There are no tools to create, change or delete anything. SPARQL accepts only SELECT, ASK, CONSTRUCT and
-DESCRIBE, and the only POST requests sent are the two read-only endpoints (search and SPARQL query).
+There are no tools to create, change or delete anything. SPARQL accepts only queries (SELECT, ASK, CONSTRUCT,
+DESCRIBE, checked with the rdflib parser), and the only POST requests sent are the two read-only endpoints
+(search and SPARQL query). The token itself carries the full rights of its user: read-only applies to what this
+server sends, not to the token.
 """
 from __future__ import annotations
 
 import logging
 import os
-import re
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
@@ -86,6 +88,15 @@ def _get(path: str, **params) -> httpx.Response:
     return _check(_client().get(path, params={k: v for k, v in params.items() if v is not None}))
 
 
+def _seg(value: str) -> str:
+    """One path segment. IDs and file names with '/', '\\' or a bare '.' / '..' are rejected (a proxy may decode
+    %2F again), everything else is fully encoded, so every tool stays on its own route."""
+    value = str(value)
+    if not value or value in (".", "..") or "/" in value or "\\" in value:
+        raise RuntimeError(f"Not a valid ID or file name: {value!r}")
+    return quote(value, safe="")
+
+
 _READ_ONLY_POST = ("api/knowledge/kitems/search", "api/knowledge/sparql")
 
 
@@ -130,8 +141,9 @@ def list_ktypes() -> list[dict]:
 
 @mcp.tool()
 def read_ktype(ktype_id: str) -> dict:
-    """Structure of a K-Type: fields with widget, unit and term (IRI), plus the class mapping."""
-    k = _get(f"api/knowledge-type/{quote(ktype_id)}").json()
+    """Structure of a K-Type: fields with widget, unit and term (IRI), the class mapping and, for K-Types defined
+    by a spec, ontology_classes, semantic_schemas and relations."""
+    k = _get(f"api/knowledge-type/{_seg(ktype_id)}").json()
     form = k.get("custom_properties") or k.get("webform") or {}
     fields = []
     for sec in form.get("sections", []) or []:
@@ -144,18 +156,41 @@ def read_ktype(ktype_id: str) -> dict:
                            "refers_to": inp.get("knowledgeType") or None,
                            "options": [o.get("label", o) if isinstance(o, dict) else o
                                        for o in inp.get("selectOptions") or []] or None})
-    return {"id": k.get("id"), "name": k.get("name"), "description": form.get("description"),
-            "classes": form.get("classMapping"), "fields": fields}
+    out = {"id": k.get("id"), "name": k.get("name"), "description": form.get("description"),
+           "classes": form.get("classMapping"), "fields": fields}
+    spec = k.get("spec") or {}          # K-Types defined by a spec carry their semantics here
+    for key in ("ontology_classes", "resolved_ontology_classes", "semantic_schemas", "relations"):
+        value = spec.get(key) or k.get(key)
+        if value:
+            out[key] = value
+    return out
+
+
+_PAGE = 500
 
 
 @mcp.tool()
 def list_kitems(ktype_id: str | None = None, limit: int = 200, offset: int = 0) -> dict:
-    """List items (K-Items), optionally of one K-Type only. Returns ID, name and K-Type."""
-    d = _get("api/knowledge/kitems", limit=1000 if ktype_id else limit, offset=0 if ktype_id else offset).json()
-    items = d.get("kitems", [])
-    if ktype_id:
-        items = [k for k in items if k.get("ktype_id") == ktype_id][offset:offset + limit]
-    return {"total_in_instance": d.get("total_count"),
+    """List items (K-Items), optionally of one K-Type only. Returns ID, name and K-Type.
+    With a K-Type filter the server pages through all items of the instance, so the result is complete."""
+    if not ktype_id:
+        d = _get("api/knowledge/kitems", limit=limit, offset=offset).json()
+        items = d.get("kitems", [])
+        total = d.get("total_count")
+        return {"total_in_instance": total, "complete": total is None or offset + len(items) >= total,
+                "items": [{"id": k["id"], "name": k["name"], "ktype": k["ktype_id"]} for k in items]}
+    matches, start, total = [], 0, None
+    while True:
+        d = _get("api/knowledge/kitems", limit=_PAGE, offset=start).json()
+        page = d.get("kitems", [])
+        total = d.get("total_count", total)
+        matches += [k for k in page if k.get("ktype_id") == ktype_id]
+        start += len(page)
+        if len(page) < _PAGE or (total is not None and start >= total):
+            break
+    items = matches[offset:offset + limit]
+    return {"total_in_instance": total, "total_of_ktype": len(matches),
+            "complete": offset + len(items) >= len(matches),
             "items": [{"id": k["id"], "name": k["name"], "ktype": k["ktype_id"]} for k in items]}
 
 
@@ -176,7 +211,7 @@ def search_kitems(term: str, ktype_ids: list[str] | None = None, limit: int = 25
 @mcp.tool()
 def read_kitem(kitem_id: str) -> dict:
     """One item with all form fields, links and attachments."""
-    k = _get(f"api/knowledge/kitems/{quote(kitem_id)}").json()
+    k = _get(f"api/knowledge/kitems/{_seg(kitem_id)}").json()
     return {
         "id": k.get("id"), "name": k.get("name"), "ktype": k.get("ktype_id"),
         "created": k.get("created_at"), "updated": k.get("updated_at"),
@@ -192,7 +227,7 @@ def read_kitem(kitem_id: str) -> dict:
 def read_attachment(kitem_id: str, filename: str, max_lines: int = 300) -> dict:
     """Load an attachment of an item. Text and CSV come back as text (cut to max_lines), other files
     (images, PDF) are saved to a temporary folder and the path is returned."""
-    r = _get(f"api/knowledge/attachments/{quote(kitem_id)}/{quote(filename)}")
+    r = _get(f"api/knowledge/attachments/{_seg(kitem_id)}/{_seg(filename)}")
     if Path(filename).suffix.lower() in (".csv", ".txt", ".md", ".json", ".ttl", ".tsv"):
         lines = r.content.decode("utf-8", errors="replace").splitlines()
         return {"file": filename, "lines_total": len(lines), "content": "\n".join(lines[:max_lines])}
@@ -202,16 +237,16 @@ def read_attachment(kitem_id: str, filename: str, max_lines: int = 300) -> dict:
     return {"file": filename, "saved_to": str(target / Path(filename).name), "bytes": len(r.content)}
 
 
-_READ_FORMS = {"SELECT", "ASK", "CONSTRUCT", "DESCRIBE"}
-_UPDATE_WORDS = re.compile(r"\b(INSERT|DELETE|LOAD|CLEAR|DROP|CREATE|ADD|MOVE|COPY|WITH)\b", re.I)
-
-
 def _read_only(query: str) -> None:
-    stripped = re.sub(r'"[^"\n]*"|\'[^\'\n]*\'|<[^>\s]*>|#[^\n]*', " ", query)   # literals, IRIs, comments
-    body = re.sub(r"(?is)^\s*((PREFIX\s+\S*\s*|BASE\s+)\s*)*", "", stripped)
-    first = (body.split() or [""])[0].upper()
-    if first not in _READ_FORMS or _UPDATE_WORDS.search(stripped):
-        raise RuntimeError("Only read-only SPARQL queries (SELECT, ASK, CONSTRUCT, DESCRIBE) are allowed.")
+    """Parse with the SPARQL query grammar of rdflib. Update requests (INSERT, DELETE, LOAD, CLEAR, DROP, ...)
+    are a different grammar and fail here, while names like ?add or schema:CreateAction pass. Only the grammar
+    is checked, so prefixes the instance predefines do not have to be declared."""
+    from rdflib.plugins.sparql.parser import parseQuery
+    try:
+        parseQuery(query)
+    except Exception as ex:
+        raise RuntimeError("Only read-only SPARQL queries (SELECT, ASK, CONSTRUCT, DESCRIBE) are allowed. "
+                           f"Parser message: {str(ex)[:300]}") from None
 
 
 @mcp.tool()
@@ -228,9 +263,16 @@ def sparql(query: str) -> dict:
     return {"result": d}
 
 
+_TERM_KINDS = ("class", "object_property", "data_property", "annotation_property", "property",
+               "measurement_unit", "all")
+
+
 @mcp.tool()
 def search_terms(word: str, kind: str = "class", limit: int = 50) -> list[dict]:
-    """Search terms of the loaded ontologies. kind: class, object_property, data_property or measurement_unit."""
+    """Search terms of the loaded ontologies. kind: class, object_property, data_property, annotation_property,
+    property, measurement_unit or all."""
+    if kind not in _TERM_KINDS:
+        raise RuntimeError(f"kind must be one of {', '.join(_TERM_KINDS)}.")
     d = _get("api/vocabulary/search", query=word, type=kind, limit=limit).json()
     items = d if isinstance(d, list) else d.get("results", d.get("items", []))
     return [{"iri": t.get("iri"), "label": t.get("label"), "kind": t.get("type"), "namespace": t.get("namespace")}

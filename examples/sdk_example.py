@@ -1,7 +1,11 @@
-"""Using the DSMS Python SDK (dsms-sdk) in scripts or notebooks that Claude writes, without Claude seeing the token.
+"""Using the DSMS Python SDK (dsms-sdk) in scripts or notebooks, with the token loaded from the credentials file.
 
-The script loads the credentials file at run time inside its own process. Claude writes and runs the code but only
-sees what the script prints. The SDK keeps the token as a pydantic SecretStr, so printing the config shows '**********'.
+The script loads the credentials file at run time inside its own process, the token is not in the code. The SDK
+keeps it as a pydantic SecretStr, so printing the config shows '**********'.
+
+Limits (see the README): this is not the protection of the MCP server. With the sandbox and denyRead on ~/.dsms
+the script cannot read the file when Claude runs it, so run it yourself. Without the sandbox the script runs as
+your user, and code that Claude writes could print the token with get_secret_value().
 
     pip install dsms-sdk
     python examples/sdk_example.py

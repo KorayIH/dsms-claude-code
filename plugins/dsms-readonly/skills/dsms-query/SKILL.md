@@ -19,7 +19,7 @@ point them to the DSMS web interface.
 | `read_kitem` | all fields, links and attachments of an item |
 | `read_attachment` | CSV and text directly, images and PDF as a local file |
 | `sparql` | read-only queries over the graph (SELECT, ASK, CONSTRUCT, DESCRIBE) |
-| `search_terms` | terms of the loaded ontologies (class, object_property, data_property, measurement_unit) |
+| `search_terms` | terms of the loaded ontologies (class, object_property, data_property, annotation_property, property, measurement_unit, all) |
 
 ## Workflow
 
